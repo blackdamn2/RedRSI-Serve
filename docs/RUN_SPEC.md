@@ -24,11 +24,41 @@ A new C, sample count, input or deployment needs a fresh baseline and run direct
   and the input order constant within a comparison.
 - `slo.watermark` requires `p50_ttft_ms` and `avg_tpot_ms`. Both limits are inclusive and
   fixed. Tail metrics are diagnostic. Optional `qps_per_card_min` provides a planning
-  reference. This new schema is RunSpec 1.3; 1.2 is not accepted.
+  reference. New runs require RunSpec 1.3.
 - Keep the native quality check. Count all requests, including refusals. Check
   evidence before scoring. A verified service refusal is a measured rejection.
   Corrupt evidence is `INVALID`, ambiguous failures are `ISOLATE` and candidate
   implementation failures are `ERROR`.
+
+### Check a checkpoint after upgrading the controller
+
+Run the same start command with `--check-resume` to check the frozen RunSpec
+without starting a worker, changing `latest`, or writing to the run directory.
+
+```bash
+./redrsi-serve start --model "$MODEL_PATH" --resume-dir runs/my-run --check-resume
+./redrsi-serve start --model "$MODEL_PATH" --resume-dir runs/my-run
+```
+
+The check prints JSON with `compatible` and the saved and target versions
+(exit 0), or a `reason` (exit 2). It checks the saved contract only. Keep the
+same model, deployment and inputs. Hardware and live engine readiness are
+outside the scope of this check.
+
+Resume uses the run's `run_spec.json` unless you provide `--run-spec`. The
+controller compares the effective policy with the board before launch and again
+under the accelerator lock. For example, omitting `gates.track_regression_cap_pct`
+and explicitly setting the historical default of 25 are equivalent. Setting it
+to 0 changes the gate. Adding an empty `budget` changes CLI ownership. Unknown
+fields must match. Restore the original settings or use a fresh run for changes.
+
+New boards record `effective_run_spec`. Older boards use the historical defaults.
+When migration changes the stored spec, the board retains `original_run_spec`.
+Resume can upgrade a 1.2 checkpoint only if it already has the 1.3 watermark
+layout, matching operating point, three baseline windows with drain and
+watermark evidence, and champion evidence. Older objectives, missing evidence
+and unknown versions require a fresh baseline. A legacy run without a RunSpec
+can still resume without one.
 
 ## Compare and confirm
 

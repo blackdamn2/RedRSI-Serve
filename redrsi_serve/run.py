@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import fcntl
 import json
 import os
 import pathlib
@@ -34,6 +33,7 @@ from redrsi_serve.scheduler_and_agents import (
 )
 from redrsi_serve.skills_kb import RoleSkillsAndKnowledgeBase, compute_scenario_id
 from redrsi_serve.process_ownership import enable_child_subreaper, reap_zombie_children
+from redrsi_serve.resume import check_contract, read_checkpoint, read_object, resume_spec
 from redrsi_serve.run_spec import (
     DEFAULT_FROZEN_LAUNCH_KEYS,
     RunSpecError,
@@ -186,6 +186,10 @@ def _finalize_stage_report(board: SharedOptimizationBoard, run_spec: Dict[str, A
 def _benchmark_spec(args: argparse.Namespace, path: str) -> Optional[Dict[str, Any]]:
     """Fold CLI switches into the frozen RunSpec before launch and resume checks."""
     spec = load_run_spec(path) if path else None
+    return _apply_benchmark_policy(args, spec)
+
+
+def _apply_benchmark_policy(args: argparse.Namespace, spec: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     overrides = {k: getattr(args, k) for k in ("adaptive_repeats", "benchmark_timeout_factor")
                  if getattr(args, k, None) is not None}
     if overrides:
@@ -199,7 +203,27 @@ def _benchmark_spec(args: argparse.Namespace, path: str) -> Optional[Dict[str, A
     return spec
 
 
+def _resume_preflight(
+    args: argparse.Namespace, run_dir: pathlib.Path,
+) -> tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    checkpoint = read_checkpoint(run_dir)
+    path = run_dir / "run_spec.json"
+    if args.run_spec:
+        path = pathlib.Path(args.run_spec)
+    spec = None
+    if args.run_spec or path.is_file():
+        if checkpoint.get("run_spec") is None:
+            raise RunSpecError("Cannot attach a RunSpec to a legacy run. Start a new stage.")
+        spec = resume_spec(read_object(path), checkpoint.get("operating_point"))
+    spec = check_contract(checkpoint, _apply_benchmark_policy(args, spec))
+    if spec is not None:
+        _apply_run_spec_to_args(args, spec)
+    return checkpoint, spec
+
+
 def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) -> int:
+    import fcntl
+
     enable_child_subreaper()
     repo_root = pathlib.Path(__file__).resolve().parents[1]
     load_dotenv_if_present([pathlib.Path.cwd(), repo_root])
@@ -208,13 +232,6 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
     model_path = pathlib.Path(args.model).resolve()
     if not model_path.exists():
         raise FileNotFoundError(f"Model path does not exist: {model_path}")
-    spec_path = getattr(args, "run_spec", "")
-    if not spec_path and args.resume_dir and (run_dir / "run_spec.json").is_file():
-        spec_path = str(run_dir / "run_spec.json")
-    run_spec = _benchmark_spec(args, spec_path)
-    if run_spec is not None:
-        _apply_run_spec_to_args(args, run_spec)
-
     resuming = bool(args.resume_dir)
     # Lifetime ownership is an OS lease, not a stale PID file. All physical
     # accelerators on this pod are currently managed as one evaluation target.
@@ -225,6 +242,14 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
     except BlockingIOError:
         owner_lock.close()
         raise RuntimeError("Another RedRSI-Serve controller owns this pod's accelerators")
+    # Recheck under the accelerator lease and restore this exact snapshot.
+    checkpoint = None
+    if resuming:
+        checkpoint, run_spec = _resume_preflight(args, run_dir)
+    else:
+        run_spec = _benchmark_spec(args, args.run_spec)
+        if run_spec is not None:
+            _apply_run_spec_to_args(args, run_spec)
     run_dir.mkdir(parents=True, exist_ok=True)
     llm.audit_dir = run_dir / "llm_calls"
     (run_dir / "daemon.pid").write_text(str(os.getpid()), encoding="utf-8")
@@ -301,31 +326,17 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
     )
     board.topology_summary = engine.topology_summary
     board.engine_internal_only = bool(getattr(args, "engine_internal_only", False))
-    restored = board.restore_from_existing() if resuming else False
+    restored = board.restore_from_existing(checkpoint) if resuming else False
     if getattr(args, "engine_internal_only", False):
         board.engine_internal_only = True
-    if restored:
-        restored_spec = copy.deepcopy(board.run_spec)
-        if restored_spec is not None and run_spec is None:
-            raise RunSpecError("The frozen RunSpec is missing. Supply the original --run-spec to resume.")
-        if run_spec is not None:
-            if restored_spec is None:
-                msg = "Cannot attach a RunSpec to a restored legacy run; start a new stage instead (stage transitions must relock the baseline)."
-                board.request_failure(msg); raise RunSpecError(msg)
-            if restored_spec != run_spec:
-                msg = "Resume cannot change the frozen RunSpec; start a new stage instead (stage transitions must relock the baseline)."
-                board.request_failure(msg); raise RunSpecError(msg)
-        if board.operating_point is None and (restored_spec is not None or run_spec is not None):
-            msg = "Restored RunSpec has no saved OperatingPoint; start a new stage instead of resuming."
-            board.request_failure(msg); raise RunSpecError(msg)
     if run_spec is not None:
-        board.set_run_spec(run_spec)
         _install_frozen_launch_keys(board, run_spec)
         if restored:
             op = board.operating_point
             # Existing v1.2 checkpoints predate the persisted exploration cap.
             op["track_regression_cap_pct"] = spec_gates(run_spec)["track_regression_cap_pct"]
             op["effective_slo"] = derive_slo_targets(run_spec)["effective_slo"]
+        board.set_run_spec(run_spec)
         engine.operating_point = board.operating_point
 
     scenario_id = compute_scenario_id(
@@ -641,12 +652,21 @@ def _make_initial_board_snapshot(args: argparse.Namespace) -> Dict[str, Any]:
 
 def cmd_start(args: argparse.Namespace) -> int:
     # Fail fast before spawning a detached daemon on a malformed contract.
-    if getattr(args, "run_spec", "") or not args.resume_dir:
+    if args.check_resume and not args.resume_dir:
+        raise RunSpecError("--check-resume requires --resume-dir")
+    if not args.resume_dir:
         _benchmark_spec(args, getattr(args, "run_spec", ""))
     ts = time.strftime("%Y%m%d-%H%M%S")
     base_runs = pathlib.Path(args.runs_root)
     if args.resume_dir:
         run_dir = pathlib.Path(args.resume_dir).resolve()
+        if args.check_resume or not args._internal_worker:
+            checkpoint, spec = _resume_preflight(copy.copy(args), run_dir)
+            if args.check_resume:
+                print(json.dumps({"compatible": True,
+                                  "saved_version": (checkpoint.get("run_spec") or {}).get("spec_version"),
+                                  "resume_version": (spec or {}).get("spec_version")}))
+                return 0
     elif args.run_dir:
         run_dir = pathlib.Path(args.run_dir).resolve()
     else:
@@ -658,10 +678,11 @@ def cmd_start(args: argparse.Namespace) -> int:
     # Spawn detached background daemon so SSH disconnect or closing TUI never interrupts optimization
     run_dir.mkdir(parents=True, exist_ok=True)
     board_init_fp = run_dir / "shared_board.json"
-    if not board_init_fp.is_file():
+    if not args.resume_dir and not board_init_fp.is_file():
         init_board = _make_initial_board_snapshot(args)
         board_init_fp.write_text(json.dumps(init_board, ensure_ascii=False, indent=2), encoding="utf-8")
-    _update_latest_symlink(run_dir)
+    if not args.resume_dir:
+        _update_latest_symlink(run_dir)
     log_fp = run_dir / "daemon.log"
     child_argv = [sys.executable, "-u", "-m", "redrsi_serve.run", *sys.argv[1:]]
     if "--run-dir" not in child_argv and "--resume-dir" not in child_argv:
@@ -677,7 +698,8 @@ def cmd_start(args: argparse.Namespace) -> int:
         start_new_session=True,
     )
     log_f.close()
-    (run_dir / "daemon.pid").write_text(str(proc.pid), encoding="utf-8")
+    if not args.resume_dir:
+        (run_dir / "daemon.pid").write_text(str(proc.pid), encoding="utf-8")
 
     web_pid: Optional[int] = None
     if not getattr(args, "no_web", False) and int(getattr(args, "web_port", 8899)) > 0:
@@ -731,6 +753,8 @@ def _pid_is_alive(pid: int) -> bool:
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
+    import fcntl
+
     board_fp = resolve_board_file(args.run_dir or None)
     run_dir = board_fp.parent
     signaled: List[tuple[str, int, pathlib.Path]] = []
@@ -911,6 +935,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--runs-root", default="./runs", help="Parent directory for run artifacts (default: ./runs)")
     p_start.add_argument("--run-dir", default="", help="Explicit run directory path (default: ./runs/redrsi-<timestamp>)")
     p_start.add_argument("--resume-dir", default="", help="Existing run directory to resume from accepted commit & ledger")
+    p_start.add_argument("--check-resume", action="store_true", help="Check the saved RunSpec without writing or starting workers")
     p_start.add_argument("--python-bin", default="", help="Serving Python interpreter path (default: auto-detect active sglang/vllm Python)")
     p_start.add_argument("--port", type=int, default=30000, help="Local HTTP port for the candidate serving engine (default: 30000)")
     p_start.add_argument("--speed-requests", type=int, default=48, help="Number of requests in each full-batch throughput measurement (default: 48)")
@@ -1011,7 +1036,14 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
     handler = _COMMAND_DISPATCH.get(args.cmd)
-    return handler(args) if handler is not None else 1
+    try:
+        return handler(args) if handler is not None else 1
+    except RunSpecError as exc:
+        if getattr(args, "check_resume", False):
+            print(json.dumps({"compatible": False, "reason": str(exc)}))
+        else:
+            print(f"RunSpec error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

@@ -101,6 +101,8 @@ class SharedOptimizationBoard:
 
         # 红藤 3.0 frozen RunSpec + derived OperatingPoint, and split outcome ledgers.
         self.run_spec: Optional[Dict[str, Any]] = None
+        self.effective_run_spec: Optional[Dict[str, Any]] = None
+        self.original_run_spec: Optional[Dict[str, Any]] = None
         self.slo: Optional[Dict[str, Any]] = None
         self.gates: Optional[Dict[str, Any]] = None
         self.operating_point: Optional[Dict[str, Any]] = None
@@ -144,11 +146,11 @@ class SharedOptimizationBoard:
         if not self.board_file.is_file():
             self._persist_unlocked()
 
-    def restore_from_existing(self) -> bool:
-        if not self.board_file.is_file():
+    def restore_from_existing(self, checkpoint: Optional[Dict[str, Any]] = None) -> bool:
+        if checkpoint is None and not self.board_file.is_file():
             return False
         with self._lock:
-            d = json.loads(self.board_file.read_text(encoding="utf-8"))
+            d = checkpoint if checkpoint is not None else json.loads(self.board_file.read_text(encoding="utf-8"))
             self.started_at = time.time() - float(d.get("wall_sec") or 0.0)
             self.status = "running"
             self.stop_reason = ""
@@ -181,6 +183,8 @@ class SharedOptimizationBoard:
                 if aid:
                     self.agent_live[aid] = dict(ag)
             self.run_spec = d.get("run_spec") or None
+            self.effective_run_spec = d.get("effective_run_spec")
+            self.original_run_spec = d.get("original_run_spec")
             self.slo = d.get("slo") if d.get("slo") is not None else (self.run_spec or {}).get("slo")
             self.gates = d.get("gates") if d.get("gates") is not None else (self.run_spec or {}).get("gates")
             self.operating_point = d.get("operating_point") or None
@@ -225,9 +229,13 @@ class SharedOptimizationBoard:
 
     def set_run_spec(self, spec: Dict[str, Any]) -> None:
         """Validate and freeze the RunSpec.  There is deliberately no agent-facing mutator."""
+        from redrsi_serve.resume import effective_spec
         from redrsi_serve.run_spec import validate_run_spec
         validate_run_spec(spec)
         with self._lock:
+            if self.run_spec and self.run_spec != spec and self.original_run_spec is None:
+                self.original_run_spec = copy.deepcopy(self.run_spec)
+            self.effective_run_spec = effective_spec(spec)
             self.run_spec = copy.deepcopy(spec)
             self.slo = copy.deepcopy(spec.get("slo"))
             self.gates = copy.deepcopy(spec.get("gates"))
@@ -1093,6 +1101,8 @@ class SharedOptimizationBoard:
                 "accepted_ledger": [dataclasses.asdict(a) for a in self.accepted_ledger],
                 "rejected_recent": [dataclasses.asdict(r) for r in self.rejected_ledger[-30:]],
                 "run_spec": self.run_spec,
+                "effective_run_spec": self.effective_run_spec,
+                "original_run_spec": self.original_run_spec,
                 "slo": self.slo,
                 "gates": self.gates,
                 "operating_point": self.operating_point,
